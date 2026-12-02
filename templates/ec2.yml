@@ -1,0 +1,157 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Stack 4 - EC2 estatica con Elastic IP que despliega la app web desde S3 y sube logs
+
+Parameters:
+  Owner:
+    Type: String
+    Default: Hector-Alfonso
+    Description: Nombre-Apellido usado en nombres de recursos y exports
+
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t2.micro, t3.micro, t3.small]
+    Description: Tipo de instancia
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: AMI mas reciente de Amazon Linux 2023
+
+Resources:
+  # Elastic IP: IP publica estatica
+  ElasticIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "EIP-${Owner}"
+        - Key: Owner
+          Value: !Ref Owner
+
+  # Instancia EC2 Amazon Linux con Apache
+  WebInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile:
+        Fn::ImportValue: !Sub "${Owner}-InstanceProfileName"
+      SubnetId: !Select
+        - 0
+        - !Split
+          - ","
+          - Fn::ImportValue: !Sub "${Owner}-SubnetIds"
+      SecurityGroupIds:
+        - Fn::ImportValue: !Sub "${Owner}-EC2SG"
+      Tags:
+        - Key: Name
+          Value: !Sub "EC2-${Owner}"
+        - Key: Owner
+          Value: !Ref Owner
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            # ===== Despliegue de la app web desde S3 =====
+            BUCKET="${BucketName}"
+            ELASTIC_IP="${ElasticIP}"
+            REGION="${AWS::Region}"
+            TS=$(date +%Y%m%d-%H%M%S)
+            LOG_DIR=/var/log/app-deploy
+            mkdir -p $LOG_DIR
+            DEPLOY_LOG=$LOG_DIR/deploy-$TS.log
+            DEBUG_LOG=$LOG_DIR/debug-$TS.log
+
+            # Todo lo que pase en el script queda en el log de debug
+            exec > >(tee -a $DEBUG_LOG) 2>&1
+            set -x
+
+            log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> $DEPLOY_LOG; }
+
+            # Metadatos de la instancia (IMDSv2)
+            TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+            meta() { curl -s -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/$1"; }
+            INSTANCE_ID=$(meta instance-id)
+            PRIVATE_IP=$(meta local-ipv4)
+            AZ=$(meta placement/availability-zone)
+
+            log "Inicio del despliegue"
+            log "Instance ID: $INSTANCE_ID | AZ: $AZ | IP privada: $PRIVATE_IP | Elastic IP: $ELASTIC_IP | Region: $REGION"
+
+            # 1. Instalar Apache y unzip
+            dnf install -y httpd unzip && log "Apache y unzip instalados" || log "ERROR instalando paquetes"
+            systemctl enable --now httpd && log "Apache iniciado" || log "ERROR iniciando Apache"
+
+            # 2. Descargar la app desde S3
+            if aws s3 cp s3://$BUCKET/app/app.zip /tmp/app.zip --region $REGION; then
+              log "app.zip descargado desde s3://$BUCKET/app/"
+            else
+              log "ERROR descargando app.zip desde S3"
+            fi
+
+            # 3. Descomprimir y publicar
+            unzip -o /tmp/app.zip -d /var/www/html && log "Aplicacion publicada en /var/www/html" || log "ERROR descomprimiendo app.zip"
+
+            # 4. Pagina de estado
+            PUBLIC_IP=$(meta public-ipv4)
+            APACHE=$(systemctl is-active httpd)
+            cat > /var/www/html/status.html <<EOF
+            <!DOCTYPE html>
+            <html lang="es"><head><meta charset="UTF-8"><title>Estado de la instancia</title>
+            <style>body{font-family:Arial,sans-serif;max-width:700px;margin:40px auto;color:#222}
+            table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:8px;text-align:left}</style>
+            </head><body>
+            <h1>Estado de la instancia</h1>
+            <table>
+            <tr><th>Instance ID</th><td>$INSTANCE_ID</td></tr>
+            <tr><th>Zona de disponibilidad</th><td>$AZ</td></tr>
+            <tr><th>IP privada</th><td>$PRIVATE_IP</td></tr>
+            <tr><th>IP publica actual</th><td>$PUBLIC_IP</td></tr>
+            <tr><th>Elastic IP</th><td>$ELASTIC_IP</td></tr>
+            <tr><th>Apache</th><td>$APACHE</td></tr>
+            <tr><th>Origen de la app</th><td>s3://$BUCKET/app/app.zip</td></tr>
+            <tr><th>Fecha de despliegue</th><td>$(date '+%Y-%m-%d %H:%M:%S %Z')</td></tr>
+            </table></body></html>
+            EOF
+            log "status.html generado"
+            log "Despliegue finalizado"
+
+            # 5. Subir logs a S3
+            aws s3 cp $DEPLOY_LOG s3://$BUCKET/logs/deploy/$INSTANCE_ID-$TS.log --region $REGION
+            aws s3 cp $DEBUG_LOG s3://$BUCKET/logs/debug/$INSTANCE_ID-$TS.log --region $REGION
+          - BucketName:
+              Fn::ImportValue: !Sub "${Owner}-BucketName"
+
+  # Asocia la Elastic IP a la instancia
+  EIPAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt ElasticIP.AllocationId
+      InstanceId: !Ref WebInstance
+
+Outputs:
+  InstanceId:
+    Description: ID de la instancia EC2
+    Value: !Ref WebInstance
+    Export:
+      Name: !Sub "${Owner}-EC2InstanceId"
+
+  ElasticIP:
+    Description: IP publica estatica de la instancia
+    Value: !Ref ElasticIP
+    Export:
+      Name: !Sub "${Owner}-ElasticIP"
+
+  WebsiteURL:
+    Description: URL del sitio web
+    Value: !Sub "http://${ElasticIP}"
+
+  StatusURL:
+    Description: URL de la pagina de estado
+    Value: !Sub "http://${ElasticIP}/status.html"
+
+  AvailabilityZone:
+    Description: Zona de disponibilidad de la instancia
+    Value: !GetAtt WebInstance.AvailabilityZone

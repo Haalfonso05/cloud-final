@@ -1,0 +1,139 @@
+name: Deploy
+
+# Solo se despliega desde main (push o ejecucion manual)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Evita que deploy y destroy corran al mismo tiempo
+concurrency:
+  group: aws-infra
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  OWNER: Hector-Alfonso
+  BUCKET_PREFIX: hector-alfonso
+
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    environment: production
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ---------- Stack 1: S3 ----------
+      - name: Deploy S3 Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "S3-${OWNER}" \
+            --template-file templates/s3.yml \
+            --parameter-overrides Owner="${OWNER}" BucketPrefix="${BUCKET_PREFIX}" \
+            --no-fail-on-empty-changeset
+
+      - name: Upload web app and create log folders
+        run: |
+          BUCKET=$(aws cloudformation describe-stacks --stack-name "S3-${OWNER}" \
+            --query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue" --output text)
+          (cd app && zip -r ../app.zip .)
+          aws s3 cp app.zip "s3://${BUCKET}/app/app.zip"
+          aws s3api put-object --bucket "${BUCKET}" --key logs/deploy/
+          aws s3api put-object --bucket "${BUCKET}" --key logs/debug/
+          aws s3 ls "s3://${BUCKET}" --recursive
+
+      # ---------- Stack 2: IAM ----------
+      - name: Deploy IAM Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "IAM-${OWNER}" \
+            --template-file templates/iam.yml \
+            --parameter-overrides Owner="${OWNER}" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --no-fail-on-empty-changeset
+
+      # ---------- Red: VPC default y 2 subredes en AZ distintas ----------
+      - name: Get default VPC and subnets
+        id: network
+        run: |
+          VPC_ID=$(aws ec2 describe-vpcs --filters Name=is-default,Values=true \
+            --query "Vpcs[0].VpcId" --output text)
+          SUBNETS=$(aws ec2 describe-subnets \
+            --filters Name=vpc-id,Values="${VPC_ID}" Name=availability-zone,Values="${AWS_REGION}a,${AWS_REGION}b" \
+            --query "Subnets[].SubnetId" --output text | tr '\t' ',')
+          echo "VPC: ${VPC_ID} | Subredes: ${SUBNETS}"
+          echo "vpc_id=${VPC_ID}" >> "$GITHUB_OUTPUT"
+          echo "subnets=${SUBNETS}" >> "$GITHUB_OUTPUT"
+
+      # ---------- Stack 3: Security ----------
+      - name: Deploy Security Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "SecurityGroups-${OWNER}" \
+            --template-file templates/security.yml \
+            --parameter-overrides Owner="${OWNER}" \
+              VpcId="${{ steps.network.outputs.vpc_id }}" \
+              SubnetIds="${{ steps.network.outputs.subnets }}" \
+            --no-fail-on-empty-changeset
+
+      # ---------- Stacks del integrante 2 (se ejecutan cuando el template exista) ----------
+      - name: Deploy EC2 Stack
+        if: hashFiles('templates/ec2.yml') != ''
+        run: |
+          aws cloudformation deploy \
+            --stack-name "EC2-${OWNER}" \
+            --template-file templates/ec2.yml \
+            --parameter-overrides Owner="${OWNER}" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --no-fail-on-empty-changeset
+
+      - name: Deploy ALB-ASG Stack
+        if: hashFiles('templates/alb-asg.yml') != ''
+        run: |
+          aws cloudformation deploy \
+            --stack-name "ALB-ASG-${OWNER}" \
+            --template-file templates/alb-asg.yml \
+            --parameter-overrides Owner="${OWNER}" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --no-fail-on-empty-changeset
+
+      - name: Deploy Automation Stack
+        if: hashFiles('templates/automation.yml') != ''
+        run: |
+          aws cloudformation deploy \
+            --stack-name "Automation-${OWNER}" \
+            --template-file templates/automation.yml \
+            --parameter-overrides Owner="${OWNER}" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --no-fail-on-empty-changeset
+
+      # ---------- Resumen de Outputs ----------
+      - name: Show stack outputs
+        if: always()
+        run: |
+          echo "## Outputs de CloudFormation" >> "$GITHUB_STEP_SUMMARY"
+          for STACK in S3 IAM SecurityGroups EC2 ALB-ASG Automation; do
+            NAME="${STACK}-${OWNER}"
+            if aws cloudformation describe-stacks --stack-name "${NAME}" > /dev/null 2>&1; then
+              echo "### ${NAME}" >> "$GITHUB_STEP_SUMMARY"
+              echo "| Output | Valor |" >> "$GITHUB_STEP_SUMMARY"
+              echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+              aws cloudformation describe-stacks --stack-name "${NAME}" \
+                --query "Stacks[0].Outputs[].[OutputKey,OutputValue]" --output text \
+                | awk -F'\t' '{print "| " $1 " | " $2 " |"}' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
