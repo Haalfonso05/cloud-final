@@ -1,0 +1,105 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Stack 3 - Security Groups para la EC2 publica, el ALB y las instancias del ASG
+
+Parameters:
+  Owner:
+    Type: String
+    Default: Hector-Alfonso
+    Description: Nombre-Apellido usado en nombres de recursos y exports
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC donde se crean los Security Groups (VPC default)
+
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subredes publicas en al menos 2 AZ (se re-exportan para los demas stacks)
+
+Resources:
+  # SG del Application Load Balancer: recibe HTTP desde internet
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "ALB-SG-${Owner}"
+      GroupDescription: Permite HTTP desde internet hacia el ALB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: HTTP publico
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "ALB-SG-${Owner}"
+        - Key: Owner
+          Value: !Ref Owner
+
+  # SG de la EC2 estatica (Elastic IP): sitio web publico
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "EC2-SG-${Owner}"
+      GroupDescription: Permite HTTP desde internet hacia la EC2 publica
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: HTTP publico
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "EC2-SG-${Owner}"
+        - Key: Owner
+          Value: !Ref Owner
+
+  # SG de las instancias del Auto Scaling Group: solo aceptan trafico del ALB
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "App-SG-${Owner}"
+      GroupDescription: Permite HTTP solo desde el ALB hacia las instancias del ASG
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: HTTP solo desde el ALB
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub "App-SG-${Owner}"
+        - Key: Owner
+          Value: !Ref Owner
+
+Outputs:
+  ALBSecurityGroupId:
+    Description: SG del ALB
+    Value: !Ref ALBSecurityGroup
+    Export:
+      Name: !Sub "${Owner}-ALBSG"
+
+  EC2SecurityGroupId:
+    Description: SG de la EC2 estatica
+    Value: !Ref EC2SecurityGroup
+    Export:
+      Name: !Sub "${Owner}-EC2SG"
+
+  AppSecurityGroupId:
+    Description: SG de las instancias del ASG
+    Value: !Ref AppSecurityGroup
+    Export:
+      Name: !Sub "${Owner}-AppSG"
+
+  VpcId:
+    Description: VPC usada por la solucion
+    Value: !Ref VpcId
+    Export:
+      Name: !Sub "${Owner}-VpcId"
+
+  SubnetIds:
+    Description: Subredes publicas separadas por coma (usar Fn::Split al importar)
+    Value: !Join [",", !Ref SubnetIds]
+    Export:
+      Name: !Sub "${Owner}-SubnetIds"
