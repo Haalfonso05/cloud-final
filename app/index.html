@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CloudComputing Electiva S.A.</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 16px; color: #222; line-height: 1.5; }
+    h1 { margin-bottom: 4px; }
+    .sub { color: #555; margin-top: 0; }
+    table { border-collapse: collapse; width: 100%; margin-top: 16px; }
+    th, td { border: 1px solid #ccc; padding: 8px; text-align: left; }
+    footer { margin-top: 32px; font-size: 14px; color: #555; }
+  </style>
+</head>
+<body>
+  <h1>CloudComputing Electiva S.A.</h1>
+  <p class="sub">Infraestructura como Código con AWS CloudFormation y GitHub Actions</p>
+
+  <p>Esta aplicación fue desplegada automáticamente: GitHub Actions la empaqueta en un .zip,
+     la sube a Amazon S3 y las instancias EC2 la descargan y la publican con Apache.</p>
+
+  <table>
+    <tr><th>Componente</th><th>Servicio</th></tr>
+    <tr><td>Almacenamiento</td><td>Amazon S3 (app/ y logs/)</td></tr>
+    <tr><td>Permisos</td><td>IAM Role + Instance Profile</td></tr>
+    <tr><td>Seguridad</td><td>Security Groups</td></tr>
+    <tr><td>Servidor web</td><td>EC2 + Elastic IP</td></tr>
+    <tr><td>Alta disponibilidad</td><td>ALB + Auto Scaling Group + Warm Pool</td></tr>
+  </table>
+
+  <p>Estado de esta instancia: <a href="status.html">status.html</a></p>
+
+  <footer>
+    Examen Final Cloud Computing — UFPSO · Héctor Alfonso &amp; Joseph Mamian
+  </footer>
+</body>
+</html>
