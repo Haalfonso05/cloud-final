@@ -1,0 +1,82 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Stack 1 - S3 Storage para la aplicacion web y los logs de despliegue
+
+Parameters:
+  Owner:
+    Type: String
+    Default: Hector-Alfonso
+    Description: Nombre-Apellido usado en nombres de recursos y exports
+
+  BucketPrefix:
+    Type: String
+    Default: hector-alfonso
+    AllowedPattern: "^[a-z0-9-]+$"
+    Description: Prefijo en minusculas para el nombre del bucket (S3 no acepta mayusculas)
+
+Resources:
+  AppBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${BucketPrefix}-cloud-final-${AWS::AccountId}"
+      # Bucket privado: bloquea cualquier acceso publico directo
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      Tags:
+        - Key: Name
+          Value: !Sub "S3-${Owner}"
+        - Key: Owner
+          Value: !Ref Owner
+
+  # Solo permite acceso por HTTPS
+  AppBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AppBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt AppBucket.Arn
+              - !Sub "${AppBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+Outputs:
+  BucketName:
+    Description: Nombre del bucket
+    Value: !Ref AppBucket
+    Export:
+      Name: !Sub "${Owner}-BucketName"
+
+  BucketArn:
+    Description: ARN del bucket (lo usa el stack IAM)
+    Value: !GetAtt AppBucket.Arn
+    Export:
+      Name: !Sub "${Owner}-BucketArn"
+
+  AppPath:
+    Description: Ruta de los .zip de la aplicacion
+    Value: !Sub "s3://${AppBucket}/app/"
+
+  DeployLogsPath:
+    Description: Ruta de los logs de despliegue
+    Value: !Sub "s3://${AppBucket}/logs/deploy/"
+
+  DebugLogsPath:
+    Description: Ruta de los logs de depuracion
+    Value: !Sub "s3://${AppBucket}/logs/debug/"
