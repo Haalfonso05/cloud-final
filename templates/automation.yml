@@ -1,0 +1,320 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Stack 6 - Automatizacion - acciones programadas del ASG y version 2 del Launch Template
+
+Parameters:
+  Owner:
+    Type: String
+    Default: Hector-Alfonso
+    Description: Nombre-Apellido usado en nombres de recursos y exports
+
+  AppVersion:
+    Type: String
+    Default: v2
+    Description: Version de la aplicacion para la version 2 del Launch Template
+
+  TimeZone:
+    Type: String
+    Default: America/Bogota
+    Description: Zona horaria de las acciones programadas
+
+  # Ciclo de demostracion: cada hora sube a 3, luego a 4, baja a 3 y vuelve a 2.
+  # Para horario laboral se pueden cambiar, ej. "0 8 * * 1-5"
+  ScaleUp1Cron:
+    Type: String
+    Default: "0 * * * *"
+  ScaleUp2Cron:
+    Type: String
+    Default: "15 * * * *"
+  ScaleDown1Cron:
+    Type: String
+    Default: "30 * * * *"
+  ScaleDown2Cron:
+    Type: String
+    Default: "45 * * * *"
+
+Resources:
+  # =====================================================
+  # Acciones programadas: 2 de incremento y 2 de reduccion
+  # =====================================================
+  ScaleUpAction1:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName:
+        Fn::ImportValue: !Sub "${Owner}-ASGName"
+      Recurrence: !Ref ScaleUp1Cron
+      TimeZone: !Ref TimeZone
+      DesiredCapacity: 3
+
+  ScaleUpAction2:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName:
+        Fn::ImportValue: !Sub "${Owner}-ASGName"
+      Recurrence: !Ref ScaleUp2Cron
+      TimeZone: !Ref TimeZone
+      DesiredCapacity: 4
+
+  ScaleDownAction1:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName:
+        Fn::ImportValue: !Sub "${Owner}-ASGName"
+      Recurrence: !Ref ScaleDown1Cron
+      TimeZone: !Ref TimeZone
+      DesiredCapacity: 3
+
+  ScaleDownAction2:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName:
+        Fn::ImportValue: !Sub "${Owner}-ASGName"
+      Recurrence: !Ref ScaleDown2Cron
+      TimeZone: !Ref TimeZone
+      DesiredCapacity: 2
+
+  # =====================================================
+  # Version 2 del Launch Template (Custom Resource + Lambda)
+  # CloudFormation no tiene un recurso para crear una version nueva
+  # de un Launch Template de otro stack, por eso se usa una Lambda.
+  # =====================================================
+  LTManagerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/LT-Version-Manager-${Owner}"
+      RetentionInDays: 7
+
+  LTManagerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "Automation-Lambda-Role-${Owner}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LaunchTemplateVersionManager
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt LTManagerLogGroup.Arn
+              - Sid: LaunchTemplate
+                Effect: Allow
+                Action:
+                  - ec2:CreateLaunchTemplateVersion
+                  - ec2:ModifyLaunchTemplate
+                  - ec2:Describe*
+                  - ec2:RunInstances
+                  - ec2:CreateTags
+                Resource: "*"
+              - Sid: AutoScaling
+                Effect: Allow
+                Action:
+                  - autoscaling:UpdateAutoScalingGroup
+                  - autoscaling:StartInstanceRefresh
+                  - autoscaling:Describe*
+                Resource: "*"
+              - Sid: PasarRolDeLasInstancias
+                Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  Fn::ImportValue: !Sub "${Owner}-RoleArn"
+
+  LTManagerFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: LTManagerLogGroup
+    Properties:
+      FunctionName: !Sub "LT-Version-Manager-${Owner}"
+      Description: Crea una nueva version del Launch Template y actualiza el ASG
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt LTManagerRole.Arn
+      Code:
+        ZipFile: |
+          import base64
+          import json
+          import urllib.request
+          import boto3
+
+          ec2 = boto3.client("ec2")
+          asg = boto3.client("autoscaling")
+
+
+          def send(event, context, status, data=None, physical_id=None, reason=""):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason or "Ver CloudWatch Logs: " + context.log_stream_name,
+                  "PhysicalResourceId": physical_id or event.get("PhysicalResourceId") or context.log_stream_name,
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data or {},
+              }).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": "", "Content-Length": str(len(body))})
+              urllib.request.urlopen(req)
+
+
+          def handler(event, context):
+              print("Evento:", event["RequestType"], event["LogicalResourceId"])
+              try:
+                  if event["RequestType"] == "Delete":
+                      send(event, context, "SUCCESS")
+                      return
+
+                  p = event["ResourceProperties"]
+                  lt_id = p["LaunchTemplateId"]
+                  asg_name = p["AutoScalingGroupName"]
+                  app_version = p["AppVersion"]
+
+                  # 1. Crear la nueva version a partir de la version 1
+                  new = ec2.create_launch_template_version(
+                      LaunchTemplateId=lt_id,
+                      SourceVersion="1",
+                      VersionDescription="Version 2 - aplicacion " + app_version,
+                      LaunchTemplateData={
+                          "UserData": base64.b64encode(p["UserData"].encode()).decode(),
+                          "TagSpecifications": [{
+                              "ResourceType": "instance",
+                              "Tags": [
+                                  {"Key": "Name", "Value": p["InstanceName"]},
+                                  {"Key": "Owner", "Value": p["Owner"]},
+                                  {"Key": "AppVersion", "Value": app_version},
+                              ],
+                          }],
+                      },
+                  )
+                  version = str(new["LaunchTemplateVersion"]["VersionNumber"])
+                  print("Version creada:", version)
+
+                  # 2. Marcarla como version por defecto
+                  ec2.modify_launch_template(LaunchTemplateId=lt_id, DefaultVersion=version)
+
+                  # 3. Actualizar el ASG para usar la nueva version
+                  template = {"LaunchTemplateId": lt_id, "Version": version}
+                  asg.update_auto_scaling_group(AutoScalingGroupName=asg_name, LaunchTemplate=template)
+                  print("ASG actualizado a la version", version)
+
+                  # 4. Reemplazar las instancias actuales por instancias con la nueva version
+                  try:
+                      asg.start_instance_refresh(
+                          AutoScalingGroupName=asg_name,
+                          DesiredConfiguration={"LaunchTemplate": template},
+                          Preferences={"MinHealthyPercentage": 50, "InstanceWarmup": 120, "SkipMatching": True},
+                      )
+                      refresh = "Iniciado"
+                  except asg.exceptions.InstanceRefreshInProgressFault:
+                      refresh = "Ya estaba en progreso"
+                  print("Instance refresh:", refresh)
+
+                  send(event, context, "SUCCESS", {"Version": version, "InstanceRefresh": refresh},
+                       physical_id=lt_id + "-v" + version)
+              except Exception as e:
+                  print("ERROR:", e)
+                  send(event, context, "FAILED", reason=str(e)[:250])
+
+  LaunchTemplateV2:
+    Type: Custom::LaunchTemplateVersion
+    Properties:
+      ServiceToken: !GetAtt LTManagerFunction.Arn
+      LaunchTemplateId:
+        Fn::ImportValue: !Sub "${Owner}-LaunchTemplateId"
+      AutoScalingGroupName:
+        Fn::ImportValue: !Sub "${Owner}-ASGName"
+      AppVersion: !Ref AppVersion
+      Owner: !Ref Owner
+      InstanceName: !Sub "ASG-Instance-${Owner}-${AppVersion}"
+      # UserData de la version 2
+      UserData: !Sub
+        - |
+          #!/bin/bash
+          # ===== Despliegue de la app web - Launch Template VERSION 2 =====
+          BUCKET="${BucketName}"
+          APP_VERSION="${AppVersion}"
+          REGION="${AWS::Region}"
+          TS=$(date +%Y%m%d-%H%M%S)
+          LOG_DIR=/var/log/app-deploy
+          mkdir -p $LOG_DIR
+          DEPLOY_LOG=$LOG_DIR/deploy-$TS.log
+          DEBUG_LOG=$LOG_DIR/debug-$TS.log
+
+          exec > >(tee -a $DEBUG_LOG) 2>&1
+          set -x
+
+          log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> $DEPLOY_LOG; }
+
+          TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+          meta() { curl -s -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/$1"; }
+          INSTANCE_ID=$(meta instance-id)
+          PRIVATE_IP=$(meta local-ipv4)
+          PUBLIC_IP=$(meta public-ipv4)
+          AZ=$(meta placement/availability-zone)
+
+          log "Inicio del despliegue (ASG) - Launch Template version 2 - app $APP_VERSION"
+          log "Instance ID: $INSTANCE_ID | AZ: $AZ | IP privada: $PRIVATE_IP | IP publica: $PUBLIC_IP | Region: $REGION"
+
+          dnf install -y httpd unzip && log "Apache y unzip instalados" || log "ERROR instalando paquetes"
+          systemctl enable --now httpd && log "Apache habilitado e iniciado" || log "ERROR iniciando Apache"
+
+          if aws s3 cp s3://$BUCKET/app/app.zip /tmp/app.zip --region $REGION; then
+            log "app.zip descargado desde s3://$BUCKET/app/"
+          else
+            log "ERROR descargando app.zip desde S3"
+          fi
+          unzip -o /tmp/app.zip -d /var/www/html && log "Aplicacion publicada en /var/www/html" || log "ERROR descomprimiendo app.zip"
+
+          cat > /var/www/html/status.html <<EOF
+          <!DOCTYPE html>
+          <html lang="es"><head><meta charset="UTF-8"><title>Estado de la instancia (ASG v2)</title>
+          <style>body{font-family:Arial,sans-serif;max-width:700px;margin:40px auto;color:#222}
+          table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:8px;text-align:left}</style>
+          </head><body>
+          <h1>Instancia del Auto Scaling Group - Version 2</h1>
+          <p>Esta instancia fue lanzada con la version 2 del Launch Template.</p>
+          <table>
+          <tr><th>Instance ID</th><td>$INSTANCE_ID</td></tr>
+          <tr><th>Zona de disponibilidad</th><td>$AZ</td></tr>
+          <tr><th>IP privada</th><td>$PRIVATE_IP</td></tr>
+          <tr><th>Version de la aplicacion</th><td>$APP_VERSION</td></tr>
+          <tr><th>Version del Launch Template</th><td>2</td></tr>
+          <tr><th>Apache</th><td>$(systemctl is-active httpd)</td></tr>
+          <tr><th>Origen de la app</th><td>s3://$BUCKET/app/app.zip</td></tr>
+          <tr><th>Fecha de despliegue</th><td>$(date '+%Y-%m-%d %H:%M:%S %Z')</td></tr>
+          </table></body></html>
+          EOF
+          log "status.html generado"
+          log "Despliegue finalizado"
+
+          aws s3 cp $DEPLOY_LOG s3://$BUCKET/logs/deploy/asg-v2-$INSTANCE_ID-$TS.log --region $REGION
+          aws s3 cp $DEBUG_LOG s3://$BUCKET/logs/debug/asg-v2-$INSTANCE_ID-$TS.log --region $REGION
+        - BucketName:
+            Fn::ImportValue: !Sub "${Owner}-BucketName"
+
+Outputs:
+  LaunchTemplateVersion:
+    Description: Version del Launch Template creada por este stack
+    Value: !GetAtt LaunchTemplateV2.Version
+
+  InstanceRefresh:
+    Description: Estado del reemplazo de instancias al aplicar la nueva version
+    Value: !GetAtt LaunchTemplateV2.InstanceRefresh
+
+  ScaleUpActions:
+    Description: Acciones programadas de incremento
+    Value: !Sub "${ScaleUpAction1} (deseado 3 - ${ScaleUp1Cron}) | ${ScaleUpAction2} (deseado 4 - ${ScaleUp2Cron})"
+
+  ScaleDownActions:
+    Description: Acciones programadas de reduccion
+    Value: !Sub "${ScaleDownAction1} (deseado 3 - ${ScaleDown1Cron}) | ${ScaleDownAction2} (deseado 2 - ${ScaleDown2Cron})"
+
+  LambdaFunction:
+    Description: Funcion que gestiona las versiones del Launch Template
+    Value: !Ref LTManagerFunction
