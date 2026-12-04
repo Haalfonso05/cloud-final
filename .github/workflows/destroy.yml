@@ -1,0 +1,150 @@
+name: Destroy
+
+# Solo se ejecuta a mano, desde main y escribiendo DESTRUIR como confirmacion
+on:
+  workflow_dispatch:
+    inputs:
+      confirmacion:
+        description: "Escribe DESTRUIR para eliminar toda la infraestructura"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Misma cola que deploy: nunca corren al mismo tiempo
+concurrency:
+  group: aws-infra
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  OWNER: Hector-Alfonso
+
+jobs:
+  destroy:
+    name: Destroy
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && inputs.confirmacion == 'DESTRUIR'
+    environment: production
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Se eliminan en orden inverso al despliegue por las dependencias de Exports/ImportValue
+
+      # ---------- Stack 6: Automation ----------
+      - name: Destroy Automation Stack
+        env:
+          STACK: Automation-${{ env.OWNER }}
+        run: |
+          if aws cloudformation describe-stacks --stack-name "$STACK" > /dev/null 2>&1; then
+            aws cloudformation delete-stack --stack-name "$STACK"
+            aws cloudformation wait stack-delete-complete --stack-name "$STACK"
+            echo "Stack $STACK eliminado"
+          else
+            echo "Stack $STACK no existe, se omite"
+          fi
+
+      # ---------- Stack 5: ALB-ASG ----------
+      - name: Cancel active instance refresh
+        run: |
+          aws autoscaling cancel-instance-refresh --auto-scaling-group-name "ASG-${OWNER}" 2>/dev/null \
+            && echo "Instance refresh cancelado" || echo "No hay instance refresh activo"
+
+      - name: Destroy ALB-ASG Stack
+        env:
+          STACK: ALB-ASG-${{ env.OWNER }}
+        run: |
+          if aws cloudformation describe-stacks --stack-name "$STACK" > /dev/null 2>&1; then
+            aws cloudformation delete-stack --stack-name "$STACK"
+            aws cloudformation wait stack-delete-complete --stack-name "$STACK"
+            echo "Stack $STACK eliminado"
+          else
+            echo "Stack $STACK no existe, se omite"
+          fi
+
+      # ---------- Stack 4: EC2 ----------
+      - name: Destroy EC2 Stack
+        env:
+          STACK: EC2-${{ env.OWNER }}
+        run: |
+          if aws cloudformation describe-stacks --stack-name "$STACK" > /dev/null 2>&1; then
+            aws cloudformation delete-stack --stack-name "$STACK"
+            aws cloudformation wait stack-delete-complete --stack-name "$STACK"
+            echo "Stack $STACK eliminado"
+          else
+            echo "Stack $STACK no existe, se omite"
+          fi
+
+      # ---------- Stack 3: Security ----------
+      - name: Destroy Security Stack
+        env:
+          STACK: SecurityGroups-${{ env.OWNER }}
+        run: |
+          if aws cloudformation describe-stacks --stack-name "$STACK" > /dev/null 2>&1; then
+            aws cloudformation delete-stack --stack-name "$STACK"
+            aws cloudformation wait stack-delete-complete --stack-name "$STACK"
+            echo "Stack $STACK eliminado"
+          else
+            echo "Stack $STACK no existe, se omite"
+          fi
+
+      # ---------- Stack 2: IAM ----------
+      - name: Destroy IAM Stack
+        env:
+          STACK: IAM-${{ env.OWNER }}
+        run: |
+          if aws cloudformation describe-stacks --stack-name "$STACK" > /dev/null 2>&1; then
+            aws cloudformation delete-stack --stack-name "$STACK"
+            aws cloudformation wait stack-delete-complete --stack-name "$STACK"
+            echo "Stack $STACK eliminado"
+          else
+            echo "Stack $STACK no existe, se omite"
+          fi
+
+      # ---------- Stack 1: S3 (primero hay que vaciar el bucket) ----------
+      - name: Empty S3 bucket
+        env:
+          STACK: S3-${{ env.OWNER }}
+        run: |
+          BUCKET=$(aws cloudformation describe-stacks --stack-name "$STACK" \
+            --query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue" --output text 2>/dev/null || true)
+          if [ -n "$BUCKET" ] && [ "$BUCKET" != "None" ]; then
+            aws s3 rm "s3://${BUCKET}" --recursive
+            echo "Bucket ${BUCKET} vaciado"
+          else
+            echo "No se encontro el bucket, se omite"
+          fi
+
+      - name: Destroy S3 Stack
+        env:
+          STACK: S3-${{ env.OWNER }}
+        run: |
+          if aws cloudformation describe-stacks --stack-name "$STACK" > /dev/null 2>&1; then
+            aws cloudformation delete-stack --stack-name "$STACK"
+            aws cloudformation wait stack-delete-complete --stack-name "$STACK"
+            echo "Stack $STACK eliminado"
+          else
+            echo "Stack $STACK no existe, se omite"
+          fi
+
+      # ---------- Verificacion final ----------
+      - name: Verify destruction
+        if: always()
+        run: |
+          echo "## Verificacion de la destruccion" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Stack | Estado |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          for STACK in Automation ALB-ASG EC2 SecurityGroups IAM S3; do
+            NAME="${STACK}-${OWNER}"
+            STATUS=$(aws cloudformation describe-stacks --stack-name "$NAME" \
+              --query "Stacks[0].StackStatus" --output text 2>/dev/null || echo "ELIMINADO")
+            echo "| ${NAME} | ${STATUS} |" >> "$GITHUB_STEP_SUMMARY"
+            echo "${NAME}: ${STATUS}"
+          done
